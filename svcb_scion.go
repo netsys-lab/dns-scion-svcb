@@ -9,42 +9,41 @@ import (
 	"strings"
 )
 
-// SCIONAddr is a SCION ISD-ASN,host address as used by the "scion"
-// SvcParamKey (SVCB_SCION).
+// SCIONAddr is a SCION address as used by the "scion"
+// SvcParamKey (SVCB_SCION), draft-john-scion-svcb.
 //
-// The ASN may be written in the presentation format either as a plain
-// decimal number or as exactly three colon-separated groups of 1-4 hex
-// digits (e.g. "2:0:4a"); the parsed form is preserved so String can
-// round-trip it.
+// An IPv4 host is held as a 4-byte netip.Addr; an IPv4-mapped IPv6 host
+// address always denotes a SCION IPv4 host address.
 type SCIONAddr struct {
 	ISD  uint16
 	ASN  uint64 // 48-bit AS number
 	Host netip.Addr
-
-	hexASN bool // whether ASN was parsed/should be printed in hex-group form
 }
 
-// ParseSCIONAddr parses a SCION address in "ISD-ASN,host" presentation
-// format, e.g. "1-150,10.20.3.215" or "1-ff00:0:110,2001:db8::1".
+// ParseSCIONAddr parses a SCION address in "ISD-AS_host" presentation
+// format, e.g. "1-ff00:0:110_192.0.2.1" or "15-64496_2001:db8::1".
+//
+// The AS number is either decimal, for values below 2^32 only, or three
+// colon-separated groups of 1-4 hexadecimal digits, for any value. The host
+// is an IPv4 or IPv6 address without a zone.
 func ParseSCIONAddr(s string) (SCIONAddr, error) {
 	isdPart, rest, ok := strings.Cut(s, "-")
 	if !ok {
 		return SCIONAddr{}, errors.New("bad scion address: missing '-' between ISD and AS")
+	}
+	if !isDecimal(isdPart, 5) {
+		return SCIONAddr{}, fmt.Errorf("bad scion address: bad ISD %q", isdPart)
 	}
 	isd, err := strconv.ParseUint(isdPart, 10, 16)
 	if err != nil {
 		return SCIONAddr{}, fmt.Errorf("bad scion address: bad ISD: %w", err)
 	}
 
-	asnPart, hostPart, ok := strings.Cut(rest, ",")
+	asnPart, hostPart, ok := strings.Cut(rest, "_")
 	if !ok {
-		return SCIONAddr{}, errors.New("bad scion address: missing ',' between AS and host")
+		return SCIONAddr{}, errors.New("bad scion address: missing '_' between AS and host")
 	}
-	if hostPart == "" {
-		return SCIONAddr{}, errors.New("bad scion address: empty host")
-	}
-
-	asn, hexASN, err := parseSCIONASN(asnPart)
+	asn, err := parseSCIONASN(asnPart)
 	if err != nil {
 		return SCIONAddr{}, err
 	}
@@ -53,64 +52,90 @@ func ParseSCIONAddr(s string) (SCIONAddr, error) {
 	if err != nil {
 		return SCIONAddr{}, fmt.Errorf("bad scion address: bad host: %w", err)
 	}
+	if host.Zone() != "" {
+		return SCIONAddr{}, errors.New("bad scion address: host must not have a zone")
+	}
 
-	return SCIONAddr{ISD: uint16(isd), ASN: asn, Host: host, hexASN: hexASN}, nil
+	return SCIONAddr{ISD: uint16(isd), ASN: asn, Host: host.Unmap()}, nil
 }
 
-// parseSCIONASN parses a 48-bit AS number, either as a plain decimal
-// number or as exactly three colon-separated groups of 1-4 hex digits.
-func parseSCIONASN(s string) (asn uint64, hexASN bool, err error) {
+// parseSCIONASN parses an AS number, either as a decimal number below 2^32
+// or as exactly three colon-separated groups of 1-4 hex digits.
+func parseSCIONASN(s string) (asn uint64, err error) {
 	if strings.Contains(s, ":") {
 		groups := strings.Split(s, ":")
 		if len(groups) != 3 {
-			return 0, false, fmt.Errorf("bad scion address: hex AS must have exactly 3 groups, got %d", len(groups))
+			return 0, fmt.Errorf("bad scion address: hex AS must have exactly 3 groups, got %d", len(groups))
 		}
 		for _, g := range groups {
 			if len(g) == 0 || len(g) > 4 {
-				return 0, false, fmt.Errorf("bad scion address: bad AS hex group %q", g)
+				return 0, fmt.Errorf("bad scion address: bad AS hex group %q", g)
 			}
 			v, err := strconv.ParseUint(g, 16, 16)
 			if err != nil {
-				return 0, false, fmt.Errorf("bad scion address: bad AS hex group %q: %w", g, err)
+				return 0, fmt.Errorf("bad scion address: bad AS hex group %q: %w", g, err)
 			}
 			asn = asn<<16 | v
 		}
-		return asn, true, nil
+		return asn, nil
 	}
 
-	asn, err = strconv.ParseUint(s, 10, 64)
-	if err != nil {
-		return 0, false, fmt.Errorf("bad scion address: bad AS: %w", err)
+	if !isDecimal(s, 10) {
+		return 0, fmt.Errorf("bad scion address: bad AS %q", s)
 	}
-	if asn >= 1<<48 {
-		return 0, false, errors.New("bad scion address: AS out of range (must fit in 48 bits)")
+	asn, _ = strconv.ParseUint(s, 10, 64) // at most 10 digits: cannot overflow
+	if asn >= 1<<32 {
+		return 0, errors.New("bad scion address: decimal AS must be below 2^32")
 	}
-	return asn, false, nil
+	return asn, nil
 }
 
-// String returns the presentation format of a, e.g. "1-150,10.20.3.215".
-// The AS number is printed in the same form (decimal or hex-groups) that
-// it was parsed in.
+// isDecimal reports whether s consists of 1 to max ASCII digits.
+func isDecimal(s string, max int) bool {
+	if len(s) == 0 || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// String returns the canonical presentation format of a: the AS number in
+// decimal below 2^32 and otherwise as three lowercase hex groups, and an
+// IPv4-mapped host in dotted-decimal form, e.g. "1-ff00:0:110_192.0.2.1".
 func (a SCIONAddr) String() string {
 	var asnStr string
-	if a.hexASN {
-		asnStr = fmt.Sprintf("%x:%x:%x", (a.ASN>>32)&0xffff, (a.ASN>>16)&0xffff, a.ASN&0xffff)
+	if a.ASN >= 1<<32 {
+		asnStr = fmt.Sprintf("%x:%x:%x", a.ASN>>32, (a.ASN>>16)&0xffff, a.ASN&0xffff)
 	} else {
 		asnStr = strconv.FormatUint(a.ASN, 10)
 	}
-	return strconv.FormatUint(uint64(a.ISD), 10) + "-" + asnStr + "," + a.Host.String()
+	return strconv.FormatUint(uint64(a.ISD), 10) + "-" + asnStr + "_" + a.Host.Unmap().String()
 }
 
-// SVCBScion pair is used to convey SCION ISD-ASN,host addresses that may
-// be used to reach the SVCB/HTTPS record's Target over SCION.
-// (Private Use until IANA assignment).
+// IsUnusable reports whether a has ISD number 0 or AS number 0 (wildcards),
+// the reserved AS number ffff:ffff:ffff, or an unspecified or multicast host
+// address. Zone operators must not publish such an address and clients must
+// ignore it. Only zone-file parsing rejects such addresses; ParseSCIONAddr
+// and wire decoding accept them.
+func (a SCIONAddr) IsUnusable() bool {
+	h := a.Host.Unmap()
+	return a.ISD == 0 || a.ASN == 0 || a.ASN == 0xffff_ffff_ffff ||
+		h.IsUnspecified() || h.IsMulticast()
+}
+
+// SVCBScion pair conveys SCION addresses at which the record's Target is
+// reachable over SCION (draft-john-scion-svcb).
 //
 // Basic use pattern for creating a scion option:
 //
 //	h := new(dns.HTTPS)
 //	h.Hdr = dns.RR_Header{Name: ".", Rrtype: dns.TypeHTTPS, Class: dns.ClassINET}
 //	e := new(dns.SVCBScion)
-//	a, _ := dns.ParseSCIONAddr("1-150,10.20.3.215")
+//	a, _ := dns.ParseSCIONAddr("1-ff00:0:110_192.0.2.1")
 //	e.Addrs = []dns.SCIONAddr{a}
 //	h.Value = append(h.Value, e)
 type SVCBScion struct {
@@ -120,27 +145,23 @@ type SVCBScion struct {
 func (*SVCBScion) Key() SVCBKey { return SVCB_SCION }
 func (s *SVCBScion) len() int   { return 24 * len(s.Addrs) }
 
-// pack encodes each address as [ISD:2][ASN:6][host:16], where host is the
-// 16-byte form of the address (IPv4 addresses are packed as IPv4-mapped
-// IPv6 addresses).
+// pack encodes each address as ISD (2 octets), AS (6 octets) and host
+// (16 octets, IPv4 as IPv4-mapped IPv6).
 func (s *SVCBScion) pack() ([]byte, error) {
-	b := make([]byte, 0, 24*len(s.Addrs))
+	if len(s.Addrs) == 0 {
+		return nil, errors.New("bad svcbscion: empty scion value")
+	}
+	b := make([]byte, 0, s.len())
 	for _, a := range s.Addrs {
 		if a.ASN >= 1<<48 {
 			return nil, errors.New("bad svcbscion: AS out of range (must fit in 48 bits)")
 		}
-		if !a.Host.IsValid() {
+		if !a.Host.IsValid() || a.Host.Zone() != "" {
 			return nil, errors.New("bad svcbscion: invalid host")
 		}
-
-		var isdBuf [2]byte
-		binary.BigEndian.PutUint16(isdBuf[:], a.ISD)
-		b = append(b, isdBuf[:]...)
-
-		var asnBuf [8]byte
-		binary.BigEndian.PutUint64(asnBuf[:], a.ASN)
-		b = append(b, asnBuf[2:]...)
-
+		b = binary.BigEndian.AppendUint16(b, a.ISD)
+		b = binary.BigEndian.AppendUint16(b, uint16(a.ASN>>32))
+		b = binary.BigEndian.AppendUint32(b, uint32(a.ASN))
 		host := a.Host.As16()
 		b = append(b, host[:]...)
 	}
@@ -152,119 +173,41 @@ func (s *SVCBScion) unpack(b []byte) error {
 		return errors.New("bad svcbscion: byte array length is not a positive multiple of 24")
 	}
 	addrs := make([]SCIONAddr, 0, len(b)/24)
-	for i := 0; i < len(b); i += 24 {
-		isd := binary.BigEndian.Uint16(b[i : i+2])
-
-		var asnBuf [8]byte
-		copy(asnBuf[2:], b[i+2:i+8])
-		asn := binary.BigEndian.Uint64(asnBuf[:])
-
-		var hostBuf [16]byte
-		copy(hostBuf[:], b[i+8:i+24])
-		host := netip.AddrFrom16(hostBuf).Unmap()
-
-		// Wire values carry no parsed text form to preserve, so rendering
-		// follows the canonical SCION convention (scionproto addr.AS.String()):
-		// ASNs >= 2^32 print as three hex groups, smaller ones in decimal.
-		addrs = append(addrs, SCIONAddr{ISD: isd, ASN: asn, Host: host, hexASN: asn >= 1<<32})
+	for ; len(b) > 0; b = b[24:] {
+		addrs = append(addrs, SCIONAddr{
+			ISD:  binary.BigEndian.Uint16(b),
+			ASN:  uint64(binary.BigEndian.Uint16(b[2:]))<<32 | uint64(binary.BigEndian.Uint32(b[4:])),
+			Host: netip.AddrFrom16([16]byte(b[8:24])).Unmap(),
+		})
 	}
 	s.Addrs = addrs
 	return nil
 }
 
-// String returns the zone-file presentation format of s: a comma-separated
-// list of SCIONAddr.
-//
-// RFC 9460 decodes a presentation value in two stages -- character-string
-// decoding (Appendix A) and then value-list decoding (Appendix A.1) -- so the
-// "\," that the value-list stage must see has to survive the first stage. The
-// comma inside each SCION address (between AS and host) is therefore written
-// "\\," in a zone file, exactly as "alpn" doubly-escapes its embedded commas.
-// A single "\," would decode to a bare comma at the first stage and split the
-// address into fragments.
 func (s *SVCBScion) String() string {
-	var str strings.Builder
+	strs := make([]string, len(s.Addrs))
 	for i, a := range s.Addrs {
-		if i > 0 {
-			str.WriteByte(',')
-		}
-		astr := a.String()
-		str.Grow(len(astr) + 2)
-		for j := 0; j < len(astr); j++ {
-			switch e := astr[j]; e {
-			// Doubly-escaped: zone "\\," -> char-string "\," -> item ",".
-			case ',':
-				str.WriteString(`\\,`)
-			// Zone "\\\\" -> char-string "\\" -> item "\".
-			case '\\':
-				str.WriteString(`\\\\`)
-			default:
-				str.WriteByte(e)
-			}
-		}
+		strs[i] = a.String()
 	}
-	return str.String()
+	return strings.Join(strs, ",")
 }
 
-// parse decodes b, the zone-file presentation value, into SCIONAddr items,
-// applying the two decoding stages of RFC 9460 in order: nextByte performs
-// character-string decoding (Appendix A, so \DDD and \X are honored), and the
-// result is then value-list decoded (Appendix A.1). A character-string-decoded
-// comma separates items; a character-string-decoded backslash introduces a
-// value-list escape whose next decoded byte ("," or "\") is taken literally as
-// address text, which is what lets ParseSCIONAddr see its own ISD-AS,host
-// separator.
-//
-// Consequently the inner comma must be written "\\," in a zone file. A single
-// "\," decodes to a bare comma in the first stage and therefore splits the
-// address into fragments that are not SCION addresses; such a record is
-// malformed and is rejected here so the caller ignores it entirely.
+// parse decodes a comma-separated list of addresses. Escape sequences are
+// not allowed; a "\" fails to parse as part of an address.
 func (s *SVCBScion) parse(b string) error {
-	if len(b) == 0 {
-		return errors.New("bad svcbscion: empty scion value")
-	}
-
-	var addrs []SCIONAddr
-	var item []byte
-	for p := 0; p < len(b); {
-		c, q := nextByte(b, p)
-		if q == 0 {
-			return errors.New("bad svcbscion: unterminated escape")
+	items := strings.Split(b, ",")
+	addrs := make([]SCIONAddr, len(items))
+	for i, item := range items {
+		a, err := ParseSCIONAddr(item)
+		if err != nil {
+			return fmt.Errorf("bad svcbscion: %w", err)
 		}
-		p += q
-		if c == ',' {
-			if len(item) == 0 {
-				return errors.New("bad svcbscion: empty scion address")
-			}
-			addr, err := ParseSCIONAddr(string(item))
-			if err != nil {
-				return fmt.Errorf("bad svcbscion: %w", err)
-			}
-			addrs = append(addrs, addr)
-			item = nil
-			continue
+		if a.IsUnusable() {
+			return fmt.Errorf("bad svcbscion: unusable address %q", item)
 		}
-		if c == '\\' {
-			dc, dq := nextByte(b, p)
-			if dq == 0 {
-				return errors.New("bad svcbscion: unterminated escape decoding comma-separated list")
-			}
-			if dc != '\\' && dc != ',' {
-				return errors.New("bad svcbscion: bad escaped character decoding comma-separated list")
-			}
-			p += dq
-			c = dc
-		}
-		item = append(item, c)
+		addrs[i] = a
 	}
-	if len(item) == 0 {
-		return errors.New("bad svcbscion: last scion address empty")
-	}
-	addr, err := ParseSCIONAddr(string(item))
-	if err != nil {
-		return fmt.Errorf("bad svcbscion: %w", err)
-	}
-	s.Addrs = append(addrs, addr)
+	s.Addrs = addrs
 	return nil
 }
 

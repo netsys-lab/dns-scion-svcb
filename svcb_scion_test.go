@@ -5,358 +5,269 @@ import (
 	"encoding/hex"
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
-func TestParseSCIONAddr(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want SCIONAddr
-	}{
-		{
-			name: "decimal ASN, ipv4 host",
-			in:   "1-150,10.20.3.215",
-			want: SCIONAddr{ISD: 1, ASN: 150, Host: netip.MustParseAddr("10.20.3.215")},
-		},
-		{
-			name: "hex ASN, ipv4 host",
-			in:   "71-2:0:4a,10.44.25.3",
-			want: SCIONAddr{ISD: 71, ASN: 0x0002_0000_004a, Host: netip.MustParseAddr("10.44.25.3")},
-		},
-		{
-			name: "hex ASN, ipv6 host",
-			in:   "1-ff00:0:110,2001:db8::1",
-			want: SCIONAddr{ISD: 1, ASN: 0xff00_0000_0110, Host: netip.MustParseAddr("2001:db8::1")},
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseSCIONAddr(tc.in)
-			if err != nil {
-				t.Fatalf("ParseSCIONAddr(%q) unexpected error: %v", tc.in, err)
-			}
-			if got.ISD != tc.want.ISD || got.ASN != tc.want.ASN || got.Host != tc.want.Host {
-				t.Fatalf("ParseSCIONAddr(%q) = %+v, want %+v", tc.in, got, tc.want)
-			}
-			if s := got.String(); s != tc.in {
-				t.Errorf("ParseSCIONAddr(%q).String() = %q, want round-trip %q", tc.in, s, tc.in)
-			}
-		})
-	}
-}
+// The vectors below are those of draft-john-scion-svcb, Appendix B.
 
-func TestParseSCIONAddrErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-	}{
-		{"missing comma", "1-150 10.20.3.215"},
-		{"ISD too large", "65536-150,10.20.3.215"},
-		{"ASN four hex groups", "1-2:0:0:4a,10.20.3.215"},
-		{"empty host", "1-150,"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			if _, err := ParseSCIONAddr(tc.in); err == nil {
-				t.Errorf("ParseSCIONAddr(%q) expected error, got nil", tc.in)
-			}
-		})
-	}
-}
-
-func TestSVCBScion(t *testing.T) {
-	s := &SVCBScion{
-		Addrs: []SCIONAddr{
-			{ISD: 1, ASN: 150, Host: netip.MustParseAddr("10.20.3.215")},
-			{ISD: 71, ASN: 200, Host: netip.MustParseAddr("2001:db8::1")},
-		},
-	}
-
-	if s.len() != 24*len(s.Addrs) {
-		t.Fatalf("len() = %d, want %d", s.len(), 24*len(s.Addrs))
-	}
-
-	b, err := s.pack()
+func mustHex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(strings.ReplaceAll(s, " ", ""))
 	if err != nil {
-		t.Fatalf("pack() unexpected error: %v", err)
+		t.Fatal(err)
 	}
-	if len(b) != s.len() {
-		t.Fatalf("pack() produced %d bytes, want %d", len(b), s.len())
-	}
-
-	got := new(SVCBScion)
-	if err := got.unpack(b); err != nil {
-		t.Fatalf("unpack() unexpected error: %v", err)
-	}
-	if !reflect.DeepEqual(got, s) {
-		t.Fatalf("pack/unpack round trip mismatch: got %+v, want %+v", got, s)
-	}
-
-	parsed := new(SVCBScion)
-	if err := parsed.parse(`1-150\\,10.20.3.215`); err != nil {
-		t.Fatalf("parse() unexpected error: %v", err)
-	}
-	want := []SCIONAddr{{ISD: 1, ASN: 150, Host: netip.MustParseAddr("10.20.3.215")}}
-	if !reflect.DeepEqual(parsed.Addrs, want) {
-		t.Fatalf("parse() = %+v, want %+v", parsed.Addrs, want)
-	}
-
-	if str := parsed.String(); str != `1-150\\,10.20.3.215` {
-		t.Fatalf("String() = %q, want %q", str, `1-150\\,10.20.3.215`)
-	}
+	return b
 }
 
-func TestSVCBScionMalformedWire(t *testing.T) {
-	s := new(SVCBScion)
-	if err := s.unpack(make([]byte, 23)); err == nil {
-		t.Fatal("unpack() of 23-byte value expected error, got nil")
-	}
-	if err := s.unpack(nil); err == nil {
-		t.Fatal("unpack() of empty value expected error, got nil")
-	}
-}
-
-func TestSVCBScionZoneRoundTrip(t *testing.T) {
-	s := `x.scion. 300 IN SVCB 1 . alpn=h3 scion=1-150\\,10.20.3.215`
-	rr, err := NewRR(s)
-	if err != nil {
-		t.Fatalf("NewRR(%q) unexpected error: %v", s, err)
-	}
-	svcb, ok := rr.(*SVCB)
-	if !ok {
-		t.Fatalf("NewRR returned %T, want *SVCB", rr)
-	}
-
-	var scion *SVCBScion
-	for _, v := range svcb.Value {
-		if v.Key() == SVCB_SCION {
-			scion, ok = v.(*SVCBScion)
-			if !ok {
-				t.Fatalf("SVCB_SCION value is %T, want *SVCBScion", v)
-			}
-		}
-	}
-	if scion == nil {
-		t.Fatal("no SVCB_SCION key/value found in parsed record")
-	}
-	want := []SCIONAddr{{ISD: 1, ASN: 150, Host: netip.MustParseAddr("10.20.3.215")}}
-	if !reflect.DeepEqual(scion.Addrs, want) {
-		t.Fatalf("scion.Addrs = %+v, want %+v", scion.Addrs, want)
-	}
-
-	rr2, err := NewRR(rr.String())
-	if err != nil {
-		t.Fatalf("NewRR(rr.String()) unexpected error: %v; original String() = %q", err, rr.String())
-	}
-	if !reflect.DeepEqual(rr, rr2) {
-		t.Fatalf("round trip mismatch:\n  original: %+v (%s)\n  reparsed: %+v (%s)", rr, rr.String(), rr2, rr2.String())
-	}
-}
-
-// Wire vectors: presentation form <-> exact 24-octet encoding.
-func TestSCIONWireVectors(t *testing.T) {
+// Appendix B.1: wire format.
+func TestSVCBScionWireVectors(t *testing.T) {
 	vectors := []struct {
-		name         string
-		presentation string
-		wireHex      string // ISD(2) | ASN(6) | host(16)
+		name string
+		zone string // presentation value
+		wire string // ISD | AS | host per 24-octet block
 	}{
-		{"decimal ASN, v4-mapped host", "1-150,10.20.3.215",
-			"0001" + "000000000096" + "00000000000000000000ffff0a1403d7"},
-		{"hex ASN, v6 host", "1-ff00:0:110,2001:db8::1",
-			"0001" + "ff0000000110" + "20010db8000000000000000000000001"},
-		{"live testbed vector (games.scion)", "71-2:0:4a,10.44.25.3",
-			"0047" + "00020000004a" + "00000000000000000000ffff0a2c1903"},
+		{"vector 1", "1-ff00:0:110_192.0.2.1",
+			"0001 ff0000000110 00000000000000000000ffffc0000201"},
+		{"vector 2", "1-ff00:0:110_2001:db8::1",
+			"0001 ff0000000110 20010db8000000000000000000000001"},
+		{"vector 3", "15-64496_198.51.100.7",
+			"000f 00000000fbf0 00000000000000000000ffffc6336407"},
+		{"vector 4", "1-ff00:0:110_192.0.2.1,2-ff00:0:220_2001:db8:220::7",
+			"0001 ff0000000110 00000000000000000000ffffc0000201" +
+				"0002 ff0000000220 20010db8022000000000000000000007"},
 	}
 	for _, tc := range vectors {
 		t.Run(tc.name, func(t *testing.T) {
-			wire, err := hex.DecodeString(tc.wireHex)
-			if err != nil {
-				t.Fatal(err)
+			wire := mustHex(t, tc.wire)
+
+			s := new(SVCBScion)
+			if err := s.parse(tc.zone); err != nil {
+				t.Fatalf("parse(%q): %v", tc.zone, err)
 			}
-			a, err := ParseSCIONAddr(tc.presentation)
-			if err != nil {
-				t.Fatalf("ParseSCIONAddr(%q): %v", tc.presentation, err)
+			if s.len() != len(wire) {
+				t.Fatalf("len() = %d, want %d", s.len(), len(wire))
 			}
-			packed, err := (&SVCBScion{Addrs: []SCIONAddr{a}}).pack()
+			packed, err := s.pack()
 			if err != nil {
 				t.Fatalf("pack(): %v", err)
 			}
 			if !bytes.Equal(packed, wire) {
-				t.Fatalf("pack(%q) = %x, want %x", tc.presentation, packed, wire)
+				t.Fatalf("pack() = %x, want %x", packed, wire)
 			}
-			// Wire -> presentation: no parsed text form exists, so rendering
-			// must follow the canonical SCION convention (hex groups >= 2^32).
-			got := new(SVCBScion)
-			if err := got.unpack(wire); err != nil {
+
+			u := new(SVCBScion)
+			if err := u.unpack(wire); err != nil {
 				t.Fatalf("unpack(%x): %v", wire, err)
 			}
-			if len(got.Addrs) != 1 {
-				t.Fatalf("unpack(%x) yielded %d addrs, want 1", wire, len(got.Addrs))
+			if !reflect.DeepEqual(u, s) {
+				t.Fatalf("unpack() = %+v, want %+v", u, s)
 			}
-			if s := got.Addrs[0].String(); s != tc.presentation {
-				t.Errorf("unpack(%x).String() = %q, want %q", wire, s, tc.presentation)
+			if got := u.String(); got != tc.zone {
+				t.Fatalf("String() = %q, want %q", got, tc.zone)
 			}
 		})
 	}
 }
 
-// The rendering threshold sits exactly at 2^32 (scionproto addr.AS.String()).
-func TestSCIONASNRenderThreshold(t *testing.T) {
-	const host = "00000000000000000000ffff0a000001" // ::ffff:10.0.0.1
-	cases := []struct {
-		name    string
-		wireHex string
-		want    string
-	}{
-		{"max decimal ASN (2^32-1)", "0001" + "0000ffffffff" + host, "1-4294967295,10.0.0.1"},
-		{"min hex ASN (2^32)", "0001" + "000100000000" + host, "1-1:0:0,10.0.0.1"},
+// Appendix B.2: canonical rendering of the wire value.
+func TestSVCBScionCanonicalRendering(t *testing.T) {
+	vectors := []struct{ in, want string }{
+		{"1-FF00:0000:0110_2001:DB8:0:0::1", "1-ff00:0:110_2001:db8::1"},
+		{"01-0:0:fbf0_::ffff:192.0.2.1", "1-64496_192.0.2.1"},
+		{"1-0:ffff:ffff_192.0.2.1", "1-4294967295_192.0.2.1"},
+		{"1-1:0:0_192.0.2.1", "1-1:0:0_192.0.2.1"},
+		{"1-ff00:0:110_::c000:201", "1-ff00:0:110_::c000:201"},
+		// Leading zeros and range limits allowed by the ABNF.
+		{"00001-0000064496_192.0.2.1", "1-64496_192.0.2.1"},
+		{"65535-4294967295_192.0.2.1", "65535-4294967295_192.0.2.1"},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			wire, err := hex.DecodeString(tc.wireHex)
-			if err != nil {
-				t.Fatal(err)
-			}
+	for _, tc := range vectors {
+		t.Run(tc.in, func(t *testing.T) {
 			s := new(SVCBScion)
-			if err := s.unpack(wire); err != nil {
-				t.Fatalf("unpack(%x): %v", wire, err)
+			if err := s.parse(tc.in); err != nil {
+				t.Fatalf("parse: %v", err)
 			}
-			if got := s.Addrs[0].String(); got != tc.want {
-				t.Errorf("unpack(%x).String() = %q, want %q", wire, got, tc.want)
-			}
-		})
-	}
-}
-
-// Multi-address value: escaped-comma list form, pack/unpack/parse/String all
-// agree. DeepEqual works because these vectors use the canonical text forms,
-// so parse-derived and threshold-derived hexASN coincide.
-func TestSVCBScionMultiAddr(t *testing.T) {
-	const pres = `1-150\\,10.20.3.215,1-ff00:0:110\\,2001:db8::1`
-	wire, err := hex.DecodeString(
-		"0001" + "000000000096" + "00000000000000000000ffff0a1403d7" +
-			"0001" + "ff0000000110" + "20010db8000000000000000000000001")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	s := new(SVCBScion)
-	if err := s.parse(pres); err != nil {
-		t.Fatalf("parse(%q): %v", pres, err)
-	}
-	if len(s.Addrs) != 2 {
-		t.Fatalf("parse(%q) yielded %d addrs, want 2", pres, len(s.Addrs))
-	}
-	packed, err := s.pack()
-	if err != nil {
-		t.Fatalf("pack(): %v", err)
-	}
-	if !bytes.Equal(packed, wire) {
-		t.Fatalf("pack() = %x, want %x", packed, wire)
-	}
-	if got := s.String(); got != pres {
-		t.Fatalf("String() = %q, want %q", got, pres)
-	}
-
-	u := new(SVCBScion)
-	if err := u.unpack(wire); err != nil {
-		t.Fatalf("unpack(%x): %v", wire, err)
-	}
-	if !reflect.DeepEqual(u, s) {
-		t.Fatalf("unpack mismatch: got %+v, want %+v", u, s)
-	}
-	if got := u.String(); got != pres {
-		t.Fatalf("unpacked String() = %q, want %q", got, pres)
-	}
-}
-
-// The draft's only wire-validity gate is the 24-octet multiple; unspecified
-// hosts are NOT prohibited. Pin acceptance so a future rejection would be a
-// deliberate, draft-visible change.
-func TestSCIONAddrUnspecifiedHostAccepted(t *testing.T) {
-	for _, in := range []string{"1-150,::", "1-150,0.0.0.0"} {
-		t.Run(in, func(t *testing.T) {
-			a, err := ParseSCIONAddr(in)
-			if err != nil {
-				t.Fatalf("ParseSCIONAddr(%q): %v", in, err)
-			}
-			packed, err := (&SVCBScion{Addrs: []SCIONAddr{a}}).pack()
+			wire, err := s.pack()
 			if err != nil {
 				t.Fatalf("pack(): %v", err)
 			}
-			if len(packed) != 24 {
-				t.Fatalf("pack() = %d bytes, want 24", len(packed))
-			}
 			u := new(SVCBScion)
-			if err := u.unpack(packed); err != nil {
+			if err := u.unpack(wire); err != nil {
 				t.Fatalf("unpack(): %v", err)
 			}
-			if got := u.Addrs[0].String(); got != in {
-				t.Errorf("round-trip = %q, want %q", got, in)
+			if got := u.String(); got != tc.want {
+				t.Errorf("rendered %q, want %q", got, tc.want)
+			}
+			// Parsing alone already yields the canonical rendering.
+			if got := s.String(); got != tc.want {
+				t.Errorf("parsed String() = %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-// RFC 9460 decodes a
-// presentation value in two stages: character-string decoding (Appendix A)
-// then value-list decoding (Appendix A.1). The "\," that the value-list stage
-// must see is therefore written "\\," in a zone file; a single "\," decodes to
-// a bare comma at the first stage and splits the address into fragments, which
-// makes the record malformed.
-func TestSVCBScionPresentationVectorsDraft02(t *testing.T) {
-	v4 := SCIONAddr{ISD: 1, ASN: 150, Host: netip.MustParseAddr("10.20.3.215")}
-	v6 := SCIONAddr{ISD: 1, ASN: 0xff0000000110, Host: netip.MustParseAddr("2001:db8::1"), hexASN: true}
+// Appendix B.3: invalid values, plus inputs outside the ABNF.
+func TestSVCBScionInvalidPresentation(t *testing.T) {
+	for _, in := range []string{
+		// Appendix B.3.
+		"1-ff00:0:110,192.0.2.1",
+		`1-ff00:0:110\_192.0.2.1`,
+		"1-4294967296_192.0.2.1",
+		"70000-ff00:0:110_192.0.2.1",
+		"1-ff00:0:01100_192.0.2.1",
+		"0-ff00:0:110_192.0.2.1",
+		"1-0_192.0.2.1",
+		"1-ffff:ffff:ffff_192.0.2.1",
+		"1-ff00:0:110_::",
+		// Other unusable addresses.
+		"1-0:0:0_192.0.2.1",
+		"1-ff00:0:110_0.0.0.0",
+		"1-ff00:0:110_::ffff:0.0.0.0",
+		"1-ff00:0:110_224.0.0.1",
+		"1-ff00:0:110_ff02::1",
+		// Out of range.
+		"65536-ff00:0:110_192.0.2.1",
+		// Outside the ABNF.
+		"",
+		"1-ff00:0:110_192.0.2.1,",
+		`1-ff00:0:110\095192.0.2.1`,
+		"1-2:0:0:4a_192.0.2.1",
+		"1-ff00:0:110_",
+		"1-ff00:0:110 192.0.2.1",
+		"+1-ff00:0:110_192.0.2.1",
+		"000000-1_192.0.2.1",
+		"1-00000000001_192.0.2.1",
+		"1-ff00:0:110_fe80::1%eth0",
+	} {
+		t.Run(in, func(t *testing.T) {
+			s := new(SVCBScion)
+			if err := s.parse(in); err == nil {
+				t.Fatalf("parse accepted %q: %+v", in, s.Addrs)
+			}
+		})
+	}
+}
 
-	t.Run("single address", func(t *testing.T) {
+// Appendix B.3: malformed wire values.
+func TestSVCBScionMalformedWire(t *testing.T) {
+	for _, n := range []int{0, 23, 25} {
 		s := new(SVCBScion)
-		if err := s.parse(`1-150\\,10.20.3.215`); err != nil {
-			t.Fatalf("parse: %v", err)
+		if err := s.unpack(make([]byte, n)); err == nil {
+			t.Errorf("unpack() of %d-octet value accepted", n)
 		}
-		if want := []SCIONAddr{v4}; !reflect.DeepEqual(s.Addrs, want) {
-			t.Fatalf("parse = %+v, want %+v", s.Addrs, want)
-		}
-		if got, want := s.String(), `1-150\\,10.20.3.215`; got != want {
-			t.Fatalf("String() = %q, want %q", got, want)
-		}
-	})
+	}
+}
 
-	t.Run("two addresses", func(t *testing.T) {
-		s := new(SVCBScion)
-		if err := s.parse(`1-150\\,10.20.3.215,1-ff00:0:110\\,2001:db8::1`); err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		if want := []SCIONAddr{v4, v6}; !reflect.DeepEqual(s.Addrs, want) {
-			t.Fatalf("parse = %+v, want %+v", s.Addrs, want)
-		}
-		if got, want := s.String(), `1-150\\,10.20.3.215,1-ff00:0:110\\,2001:db8::1`; got != want {
-			t.Fatalf("String() = %q, want %q", got, want)
-		}
-	})
+// A malformed value makes the whole message fail to unpack. This is a known
+// deviation: the draft (and RFC 9460 Section 2.2) requires rejecting only the
+// SVCB RRset, but miekg/dns fails the message on any SvcParam unpack error.
+func TestSVCBScionMalformedWireInMessage(t *testing.T) {
+	m := new(Msg)
+	m.SetQuestion("web.example.", TypeHTTPS)
+	m.Answer = []RR{&HTTPS{SVCB{
+		Hdr:      RR_Header{Name: "web.example.", Rrtype: TypeHTTPS, Class: ClassINET, Ttl: 300},
+		Priority: 1,
+		Target:   ".",
+		Value:    []SVCBKeyValue{&SVCBLocal{KeyCode: SVCB_SCION, Data: make([]byte, 23)}},
+	}}}
+	b, err := m.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := new(Msg).Unpack(b); err == nil {
+		t.Fatal("Unpack accepted a message with a malformed scion value")
+	}
+}
 
-	// Third vector: a single "\," does not survive character-string decoding,
-	// so the comma splits the value into [1-150] and [10.20.3.215], neither of
-	// which is a SCION address. The record MUST be entirely ignored.
-	t.Run("single backslash is malformed", func(t *testing.T) {
-		s := new(SVCBScion)
-		if err := s.parse(`1-150\,10.20.3.215`); err == nil {
-			t.Fatalf("parse(`1-150\\\\,10.20.3.215`) = %+v, want error (malformed per draft-02)", s.Addrs)
-		}
-	})
+// A value with unusable addresses is well-formed: clients ignore those
+// addresses rather than reject the value, so unpack keeps them for the
+// caller to filter.
+func TestSVCBScionUnpackKeepsUnusable(t *testing.T) {
+	wire := mustHex(t, "0000 ff0000000110 00000000000000000000ffffc0000201"+
+		"0001 ff0000000110 00000000000000000000ffffc0000201")
+	s := new(SVCBScion)
+	if err := s.unpack(wire); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(s.Addrs) != 2 || !s.Addrs[0].IsUnusable() || s.Addrs[1].IsUnusable() {
+		t.Fatalf("unpack() = %+v", s.Addrs)
+	}
+}
 
-	t.Run("zone round trip", func(t *testing.T) {
-		in := `x.scion. 300 IN SVCB 1 . alpn=h3 scion=1-150\\,10.20.3.215`
-		rr, err := NewRR(in)
-		if err != nil {
-			t.Fatalf("NewRR(%q): %v", in, err)
+func TestSVCBScionPackInvalid(t *testing.T) {
+	for _, s := range []*SVCBScion{
+		{},
+		{Addrs: []SCIONAddr{{ISD: 1, ASN: 0xff0000000110, Host: netip.MustParseAddr("fe80::1%eth0")}}},
+		{Addrs: []SCIONAddr{{ISD: 1, ASN: 1 << 48, Host: netip.MustParseAddr("192.0.2.1")}}},
+		{Addrs: []SCIONAddr{{ISD: 1, ASN: 0xff0000000110}}},
+	} {
+		if _, err := s.pack(); err == nil {
+			t.Errorf("pack() accepted %+v", s.Addrs)
 		}
-		rr2, err := NewRR(rr.String())
-		if err != nil {
-			t.Fatalf("NewRR(rr.String()=%q): %v", rr.String(), err)
+	}
+}
+
+func TestSCIONAddrIsUnusable(t *testing.T) {
+	h := netip.MustParseAddr("192.0.2.1")
+	for _, tc := range []struct {
+		a    SCIONAddr
+		want bool
+	}{
+		{SCIONAddr{ISD: 1, ASN: 0xff0000000110, Host: h}, false},
+		{SCIONAddr{ISD: 0, ASN: 0xff0000000110, Host: h}, true},
+		{SCIONAddr{ISD: 1, ASN: 0, Host: h}, true},
+		{SCIONAddr{ISD: 1, ASN: 0xffffffffffff, Host: h}, true},
+		{SCIONAddr{ISD: 1, ASN: 0xff0000000110, Host: netip.IPv6Unspecified()}, true},
+		{SCIONAddr{ISD: 1, ASN: 0xff0000000110, Host: netip.MustParseAddr("::ffff:224.0.0.1")}, true},
+	} {
+		if got := tc.a.IsUnusable(); got != tc.want {
+			t.Errorf("%v.IsUnusable() = %v, want %v", tc.a, got, tc.want)
 		}
-		if !reflect.DeepEqual(rr, rr2) {
-			t.Fatalf("round trip mismatch:\n  %s\n  %s", rr.String(), rr2.String())
+	}
+}
+
+func TestSVCBScionZoneRoundTrip(t *testing.T) {
+	in := `web.example. 3600 IN HTTPS 1 . alpn=h3 scion=1-ff00:0:110_192.0.2.1,2-ff00:0:220_2001:db8:220::7`
+	rr, err := NewRR(in)
+	if err != nil {
+		t.Fatalf("NewRR(%q): %v", in, err)
+	}
+	if !strings.Contains(rr.String(), `scion="1-ff00:0:110_192.0.2.1,2-ff00:0:220_2001:db8:220::7"`) {
+		t.Fatalf("String() = %q", rr.String())
+	}
+	rr2, err := NewRR(rr.String())
+	if err != nil {
+		t.Fatalf("NewRR(%q): %v", rr.String(), err)
+	}
+	if !reflect.DeepEqual(rr, rr2) {
+		t.Fatalf("round trip mismatch:\n  %s\n  %s", rr, rr2)
+	}
+}
+
+// Escape sequences are not allowed, even ones that decode to valid text.
+func TestSVCBScionZoneEscapes(t *testing.T) {
+	for _, in := range []string{
+		`web.example. 3600 IN HTTPS 1 . scion=1-ff00:0:110\_192.0.2.1`,
+		`web.example. 3600 IN HTTPS 1 . scion="1-ff00:0:110\095192.0.2.1"`,
+		`web.example. 3600 IN HTTPS 1 . scion=1-ff00:0:110\\,192.0.2.1`,
+	} {
+		if rr, err := NewRR(in); err == nil {
+			t.Errorf("NewRR(%q) accepted: %s", in, rr)
 		}
-	})
+	}
+}
+
+// 65281 (formerly scion-policy) is an ordinary unknown key.
+func TestSVCBKey65281IsUnknown(t *testing.T) {
+	if _, err := NewRR(`web.example. 3600 IN HTTPS 1 . scion-policy=latency`); err == nil {
+		t.Error("NewRR accepted scion-policy")
+	}
+	rr, err := NewRR(`web.example. 3600 IN HTTPS 1 . key65281="abc"`)
+	if err != nil {
+		t.Fatalf("NewRR: %v", err)
+	}
+	if _, ok := rr.(*HTTPS).Value[0].(*SVCBLocal); !ok {
+		t.Fatalf("key65281 parsed as %T", rr.(*HTTPS).Value[0])
+	}
 }
