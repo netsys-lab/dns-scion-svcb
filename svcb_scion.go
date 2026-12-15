@@ -2,6 +2,7 @@ package dns
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -138,16 +139,50 @@ func (a SCIONAddr) IsUnusable() bool {
 //	a, _ := dns.ParseSCIONAddr("1-ff00:0:110_192.0.2.1")
 //	e.Addrs = []dns.SCIONAddr{a}
 //	h.Value = append(h.Value, e)
+//
+// # Malformed values
+//
+// A SvcParamValue received on the wire that is empty or whose length is not
+// a multiple of 24 octets is malformed (draft-john-scion-svcb, Section 3.1).
+// Unpacking such a value does not fail, so that the rest of the DNS message
+// is still usable. Instead the octets are kept verbatim, Addrs is nil and
+// Malformed reports true. Packing writes the octets back unchanged.
+//
+// Callers that implement the key MUST treat a malformed value as making the
+// whole RR malformed and reject the entire RRset it belongs to, as RFC 9460
+// Section 2.2 requires. They must not use the other RRs of the set, and must
+// not use Addrs of a malformed value.
 type SVCBScion struct {
 	Addrs []SCIONAddr
+
+	// raw holds the wire octets of a malformed value. malformed is kept
+	// separate because a malformed value may be empty.
+	raw       []byte
+	malformed bool
 }
 
+// Malformed reports whether the value was unpacked from a wire value whose
+// length is zero or not a multiple of 24 octets. Callers MUST then reject the
+// entire RRset (RFC 9460 Section 2.2). Values built in code or parsed from
+// presentation format are never malformed.
+func (s *SVCBScion) Malformed() bool { return s.malformed }
+
 func (*SVCBScion) Key() SVCBKey { return SVCB_SCION }
-func (s *SVCBScion) len() int   { return 24 * len(s.Addrs) }
+func (s *SVCBScion) len() int {
+	if s.malformed {
+		return len(s.raw)
+	}
+	return 24 * len(s.Addrs)
+}
 
 // pack encodes each address as ISD (2 octets), AS (6 octets) and host
 // (16 octets, IPv4 as IPv4-mapped IPv6).
+//
+// A malformed value is written back as the octets it was unpacked from.
 func (s *SVCBScion) pack() ([]byte, error) {
+	if s.malformed {
+		return append([]byte(nil), s.raw...), nil
+	}
 	if len(s.Addrs) == 0 {
 		return nil, errors.New("bad svcbscion: empty scion value")
 	}
@@ -168,10 +203,17 @@ func (s *SVCBScion) pack() ([]byte, error) {
 	return b, nil
 }
 
+// unpack decodes the wire value. A value that is empty or not a multiple of
+// 24 octets is not an error: it is kept as is and marked malformed, see the
+// type documentation.
 func (s *SVCBScion) unpack(b []byte) error {
 	if len(b) == 0 || len(b)%24 != 0 {
-		return errors.New("bad svcbscion: byte array length is not a positive multiple of 24")
+		s.Addrs = nil
+		s.raw = append([]byte{}, b...) // b aliases the message buffer
+		s.malformed = true
+		return nil
 	}
+	s.raw, s.malformed = nil, false
 	addrs := make([]SCIONAddr, 0, len(b)/24)
 	for ; len(b) > 0; b = b[24:] {
 		addrs = append(addrs, SCIONAddr{
@@ -184,7 +226,18 @@ func (s *SVCBScion) unpack(b []byte) error {
 	return nil
 }
 
+// String returns the comma-separated addresses. A malformed value is
+// rendered in the generic RFC 3597 form "\# <length> <hex>", for example
+// "\# 23 0001ff...". That text is not a list of addresses, so it cannot be
+// mistaken for a valid value, it shows the exact octets for diagnosis, and
+// parse rejects it.
 func (s *SVCBScion) String() string {
+	if s.malformed {
+		if len(s.raw) == 0 {
+			return `\# 0`
+		}
+		return `\# ` + strconv.Itoa(len(s.raw)) + " " + hex.EncodeToString(s.raw)
+	}
 	strs := make([]string, len(s.Addrs))
 	for i, a := range s.Addrs {
 		strs[i] = a.String()
@@ -212,5 +265,9 @@ func (s *SVCBScion) parse(b string) error {
 }
 
 func (s *SVCBScion) copy() SVCBKeyValue {
-	return &SVCBScion{Addrs: cloneSlice(s.Addrs)}
+	c := &SVCBScion{Addrs: cloneSlice(s.Addrs), malformed: s.malformed}
+	if s.malformed {
+		c.raw = append([]byte{}, s.raw...)
+	}
+	return c
 }

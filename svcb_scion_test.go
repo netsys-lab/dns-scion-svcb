@@ -3,8 +3,10 @@ package dns
 import (
 	"bytes"
 	"encoding/hex"
+	"net"
 	"net/netip"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -149,34 +151,144 @@ func TestSVCBScionInvalidPresentation(t *testing.T) {
 	}
 }
 
-// Appendix B.3: malformed wire values.
+// Appendix B.3: malformed wire values. unpack succeeds, keeps the octets and
+// marks the value malformed so the caller can reject the RRset.
 func TestSVCBScionMalformedWire(t *testing.T) {
 	for _, n := range []int{0, 23, 25} {
+		raw := bytes.Repeat([]byte{0xab}, n)
 		s := new(SVCBScion)
-		if err := s.unpack(make([]byte, n)); err == nil {
-			t.Errorf("unpack() of %d-octet value accepted", n)
+		if err := s.unpack(raw); err != nil {
+			t.Fatalf("unpack() of %d-octet value: %v", n, err)
 		}
+		if !s.Malformed() {
+			t.Errorf("%d octets: Malformed() = false", n)
+		}
+		if len(s.Addrs) != 0 {
+			t.Errorf("%d octets: Addrs = %v, want none", n, s.Addrs)
+		}
+		if s.len() != n {
+			t.Errorf("%d octets: len() = %d", n, s.len())
+		}
+		if n > 0 {
+			raw[0] ^= 0xff // unpack must not alias its input
+			if s.raw[0] != 0xab {
+				t.Errorf("%d octets: unpack aliases its input", n)
+			}
+			raw[0] ^= 0xff
+		}
+		packed, err := s.pack()
+		if err != nil || !bytes.Equal(packed, raw) {
+			t.Errorf("%d octets: pack() = %x, %v; want %x", n, packed, err, raw)
+		}
+		want := `\# ` + strconv.Itoa(n)
+		if n > 0 {
+			want += " " + hex.EncodeToString(raw)
+		}
+		if got := s.String(); got != want {
+			t.Errorf("%d octets: String() = %q, want %q", n, got, want)
+		}
+		if err := new(SVCBScion).parse(s.String()); err == nil {
+			t.Errorf("%d octets: parse accepted String() output", n)
+		}
+		c := s.copy().(*SVCBScion)
+		if !c.Malformed() || c.String() != s.String() {
+			t.Errorf("%d octets: copy() = %q, malformed %v", n, c.String(), c.Malformed())
+		}
+		if n > 0 {
+			c.raw[0] ^= 0xff
+			if s.raw[0] != 0xab {
+				t.Errorf("%d octets: copy() shares raw octets", n)
+			}
+		}
+	}
+
+	// Unpacking into a reused value resets the malformed state.
+	s := new(SVCBScion)
+	if err := s.unpack(make([]byte, 23)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.unpack(mustHex(t, "0001 ff0000000110 00000000000000000000ffffc0000201")); err != nil {
+		t.Fatal(err)
+	}
+	if s.Malformed() || len(s.Addrs) != 1 {
+		t.Fatalf("after valid unpack: malformed %v, addrs %v", s.Malformed(), s.Addrs)
 	}
 }
 
-// A malformed value makes the whole message fail to unpack. This is a known
-// deviation: the draft (and RFC 9460 Section 2.2) requires rejecting only the
-// SVCB RRset, but miekg/dns fails the message on any SvcParam unpack error.
+// A malformed value does not make the message fail to unpack. The caller
+// sees it through Malformed and rejects the RRset (RFC 9460 Section 2.2).
+// The message re-packs to the same bytes and other RRs are intact.
 func TestSVCBScionMalformedWireInMessage(t *testing.T) {
-	m := new(Msg)
-	m.SetQuestion("web.example.", TypeHTTPS)
-	m.Answer = []RR{&HTTPS{SVCB{
-		Hdr:      RR_Header{Name: "web.example.", Rrtype: TypeHTTPS, Class: ClassINET, Ttl: 300},
-		Priority: 1,
-		Target:   ".",
-		Value:    []SVCBKeyValue{&SVCBLocal{KeyCode: SVCB_SCION, Data: make([]byte, 23)}},
-	}}}
-	b, err := m.Pack()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := new(Msg).Unpack(b); err == nil {
-		t.Fatal("Unpack accepted a message with a malformed scion value")
+	valid := mustHex(t, "0001 ff0000000110 00000000000000000000ffffc0000201")
+	for _, n := range []int{0, 23, 25} {
+		m := new(Msg)
+		m.SetQuestion("web.example.", TypeHTTPS)
+		m.Answer = []RR{
+			&HTTPS{SVCB{
+				Hdr:      RR_Header{Name: "web.example.", Rrtype: TypeHTTPS, Class: ClassINET, Ttl: 300},
+				Priority: 1,
+				Target:   ".",
+				Value:    []SVCBKeyValue{&SVCBLocal{KeyCode: SVCB_SCION, Data: bytes.Repeat([]byte{0x11}, n)}},
+			}},
+			&HTTPS{SVCB{
+				Hdr:      RR_Header{Name: "web.example.", Rrtype: TypeHTTPS, Class: ClassINET, Ttl: 300},
+				Priority: 2,
+				Target:   "alt.example.",
+				Value: []SVCBKeyValue{
+					&SVCBAlpn{Alpn: []string{"h2"}},
+					&SVCBLocal{KeyCode: SVCB_SCION, Data: valid},
+				},
+			}},
+			&A{Hdr: RR_Header{Name: "web.example.", Rrtype: TypeA, Class: ClassINET, Ttl: 300}, A: net.IPv4(192, 0, 2, 1)},
+		}
+		b, err := m.Pack()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		got := new(Msg)
+		if err := got.Unpack(b); err != nil {
+			t.Fatalf("%d octets: Unpack: %v", n, err)
+		}
+		if len(got.Answer) != 3 {
+			t.Fatalf("%d octets: %d answers, want 3", n, len(got.Answer))
+		}
+
+		bad := got.Answer[0].(*HTTPS).Value
+		if len(bad) != 1 {
+			t.Fatalf("%d octets: bad RR has %d params", n, len(bad))
+		}
+		sc, ok := bad[0].(*SVCBScion)
+		if !ok || !sc.Malformed() {
+			t.Fatalf("%d octets: first RR value = %#v, want malformed *SVCBScion", n, bad[0])
+		}
+
+		good := got.Answer[1].(*HTTPS)
+		if good.Priority != 2 || good.Target != "alt.example." || len(good.Value) != 2 {
+			t.Fatalf("%d octets: second RR damaged: %v", n, good)
+		}
+		if _, ok := good.Value[0].(*SVCBAlpn); !ok {
+			t.Fatalf("%d octets: second RR alpn = %#v", n, good.Value[0])
+		}
+		gs, ok := good.Value[1].(*SVCBScion)
+		if !ok || gs.Malformed() || len(gs.Addrs) != 1 || gs.String() != "1-ff00:0:110_192.0.2.1" {
+			t.Fatalf("%d octets: second RR scion = %#v", n, good.Value[1])
+		}
+		if a, ok := got.Answer[2].(*A); !ok || !a.A.Equal(net.IPv4(192, 0, 2, 1)) {
+			t.Fatalf("%d octets: A RR = %v", n, got.Answer[2])
+		}
+
+		b2, err := got.Pack()
+		if err != nil {
+			t.Fatalf("%d octets: re-Pack: %v", n, err)
+		}
+		if !bytes.Equal(b, b2) {
+			t.Fatalf("%d octets: message changed on round trip:\n%x\n%x", n, b, b2)
+		}
+		if !IsDuplicate(m.Answer[0], got.Answer[0]) {
+			t.Errorf("%d octets: isDuplicate says original and unpacked RR differ", n)
+		}
+		_ = got.Answer[0].String() // must not panic
 	}
 }
 
